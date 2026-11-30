@@ -13,7 +13,7 @@ android {
 
     defaultConfig {
         applicationId = "com.mismensajes.app"
-        minSdk = 34          // Android 14
+        minSdk = 29          // Android 10 (lo nuevo se usa con controles por versión)
         targetSdk = 35
         versionCode = numeroCompilacion
         // Lo define el workflow según el tag (ej. 0.0.1); en compilaciones de prueba queda "prueba-N".
@@ -52,6 +52,10 @@ android {
     lint {
         abortOnError = false
         checkReleaseBuilds = false
+        // Lint solo se corre en el paso "Revisar funciones nuevas" del workflow: busca llamadas a
+        // funciones de Android más nuevas que minSdk sin control de versión (en :app y en :nucleo).
+        checkOnly += "NewApi"
+        checkDependencies = true
     }
 }
 

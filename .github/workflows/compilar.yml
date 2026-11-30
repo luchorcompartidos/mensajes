@@ -97,6 +97,19 @@ jobs:
           KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
         run: gradle assembleRelease --no-daemon
 
+      - name: Revisar funciones nuevas (mínimo Android 10)
+        run: |
+          gradle :app:lintRelease --no-daemon || true
+          R=app/build/reports/lint-results-release.xml
+          if [ ! -f "$R" ]; then echo "::error::No se generó el reporte de lint"; exit 1; fi
+          n=$(grep -c 'id="NewApi"' "$R" || true)
+          if [ "$n" != "0" ]; then
+            grep -A3 'id="NewApi"' "$R" | grep -E 'message=|file=|line=' | sed 's/^ *//'
+            echo "::error::$n llamada(s) a funciones más nuevas que minSdk sin control de versión"
+            exit 1
+          fi
+          echo "Sin funciones nuevas sin control (NewApi = 0)."
+
       - name: Guardar APK de prueba
         if: env.TIPO == 'prueba'
         uses: actions/upload-artifact@v4
