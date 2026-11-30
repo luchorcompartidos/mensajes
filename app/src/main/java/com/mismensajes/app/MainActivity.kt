@@ -86,7 +86,7 @@ class MainActivity : Activity() {
             .setTitle("Importar envíos (CSV)")
             .setMessage("Elegí un archivo CSV (Google Sheets: Archivo > Descargar > CSV; también sirve Excel o Drive).\n\n" +
                 "Una fila por destinatario. Las filas con el mismo título, fecha y hora forman un envío.\n\n" +
-                "Columnas: titulo, fecha (dd/mm/aaaa), hora (hh:mm), numero (o nombre de un contacto), texto.\n" +
+                "Columnas: titulo, fecha (dd/mm/aaaa), hora (hh:mm), numero (o nombre de un contacto o de un grupo de WhatsApp), texto.\n" +
                 "Opcionales: alarma (sí/no), repeticion (diaria, semanal, mensual, anual) y veces (terminar después de X veces).\n\n" +
                 "Antes de importar se muestra una vista previa. Se suma y se actualiza; no se borra nada.")
             .setPositiveButton("Elegir archivo") { _, _ ->

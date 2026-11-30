@@ -46,7 +46,8 @@ object Variables {
     /** Nombres de columnas que el lector de CSV ya usa (no pueden ser variables propias). */
     val RESERVADAS = setOf("numero", "telefono", "celular", "whatsapp", "nombre", "contacto", "lista", "listas", "default",
         "grupo_default", "modo", "canal", "enviar_por", "titulo", "asunto", "texto", "mensaje", "alarma", "repeticion",
-        "repetir", "se_repite", "veces", "cantidad_de_veces", "terminar_despues_de")
+        "repetir", "se_repite", "veces", "cantidad_de_veces", "terminar_despues_de", "tipo", "link", "enlace",
+        "link_de_invitacion", "forma", "forma_de_envio")
 
     /** Es el nombre de una variable de la app (no puede usarse como variable propia). */
     fun esDeLaApp(clave: String) = LISTA.any { it.clave == clave }

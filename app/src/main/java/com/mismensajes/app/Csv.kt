@@ -111,7 +111,8 @@ object Csv {
 }
 
 /**
- * Importación y exportación de contactos (columnas `numero`, `nombre`, `lista`, `default`, `modo`).
+ * Importación y exportación de contactos (columnas `numero`, `nombre`, `lista`, `default`, `modo`; para grupos de
+ * WhatsApp `tipo` = grupo, `link` y `forma`). Los grupos se reconocen por el nombre (no tienen número).
  * Cualquier otra columna es una variable propia del contacto ({empresa}): se guarda en [Contacto.datos].
  */
 object CsvContactos {
@@ -120,6 +121,20 @@ object CsvContactos {
     private val COL_LISTA = setOf("lista", "listas")
     private val COL_DEFAULT = setOf("default", "grupo default")
     private val COL_MODO = setOf("modo", "canal", "enviar por")
+    private val COL_TIPO = setOf("tipo")
+    private val COL_LINK = setOf("link", "enlace", "link de invitacion")
+    private val COL_FORMA = setOf("forma", "forma de envio")
+    private val ES_GRUPO = setOf("grupo", "grupo de whatsapp", "grupo whatsapp", "g")
+    private val ES_CONTACTO = setOf("", "contacto", "c", "persona")
+
+    /** Valor de la columna `forma`: link / compartir (vacío = la de siempre: por link si tiene link). */
+    fun leerForma(v: String): FormaGrupo? = when (Csv.normalizar(v).replace(" ", "")) {
+        "link", "porlink", "enlace", "l" -> FormaGrupo.LINK
+        "compartir", "c" -> FormaGrupo.COMPARTIR
+        else -> null
+    }
+
+    fun escribirForma(f: FormaGrupo) = if (f == FormaGrupo.LINK) "link" else "compartir"
 
     /** Valor de la columna `modo`: whatsapp / sms / ambos (vacío = no se indica). */
     fun leerModo(v: String): ModoEnvio? = when (Csv.normalizar(v).replace(" ", "")) {
@@ -135,7 +150,8 @@ object CsvContactos {
 
     data class Fila(val fila: Int, val numero: String, val nombre: String, val listas: List<String>,
                     val porDefecto: Boolean, val existente: Contacto?, val modo: ModoEnvio? = null,
-                    val datos: Map<String, String> = emptyMap())
+                    val datos: Map<String, String> = emptyMap(), val grupo: Boolean = false,
+                    val link: String = "", val forma: FormaGrupo? = null)
 
     data class Analisis(val filas: List<Fila>, val errores: List<String>, val avisos: List<String>,
                         val listasNuevas: List<String>, val errorGeneral: String? = null,
@@ -151,13 +167,18 @@ object CsvContactos {
         val enc = filas[0].map { Csv.normalizar(it) }
         fun col(nombres: Set<String>) = enc.indexOfFirst { it in nombres }
         val iNum = col(COL_NUMERO); val iNom = col(COL_NOMBRE); val iLis = col(COL_LISTA); val iDef = col(COL_DEFAULT); val iModo = col(COL_MODO)
-        if (iNum < 0) return Analisis(emptyList(), emptyList(), emptyList(), emptyList(),
+        val iTipo = col(COL_TIPO); val iLink = col(COL_LINK); val iForma = col(COL_FORMA)
+        if (iNum < 0 && iTipo < 0) return Analisis(emptyList(), emptyList(), emptyList(), emptyList(),
             "Falta la columna «numero» en la primera fila (encabezados). Columnas encontradas: " +
                 filas[0].joinToString(", ") { "«${it.trim()}»" } + ".")
 
         val avisos = mutableListOf<String>()
-        val vars = Csv.columnasVariables(filas[0], COL_NUMERO + COL_NOMBRE + COL_LISTA + COL_DEFAULT + COL_MODO, avisos)
-        val actuales = Contactos.todos(ctx).associateBy { it.numeroWhatsapp() }
+        val vars = Csv.columnasVariables(filas[0], COL_NUMERO + COL_NOMBRE + COL_LISTA + COL_DEFAULT + COL_MODO +
+            COL_TIPO + COL_LINK + COL_FORMA, avisos)
+        val todos = Contactos.todos(ctx)
+        val actuales = todos.filter { !it.grupo }.associateBy { it.numeroWhatsapp() }
+        val gruposActuales = todos.filter { it.grupo }.associateBy { Csv.normalizar(it.nombre) }
+        val gruposVistos = mutableMapOf<String, Int>()
         val listasActuales = Listas.todas(ctx).map { Csv.normalizar(it.nombre) }.toSet()
         val vistos = mutableMapOf<String, Int>()
         val ok = mutableListOf<Fila>(); val errores = mutableListOf<String>()
@@ -165,6 +186,33 @@ object CsvContactos {
         filas.drop(1).forEachIndexed { idx, f ->
             val n = idx + 2   // fila 1 = encabezados
             fun v(i: Int) = if (i >= 0 && i < f.size) f[i].trim() else ""
+            val tipo = Csv.normalizar(v(iTipo))
+            if (tipo !in ES_GRUPO && tipo !in ES_CONTACTO) {
+                errores += "Fila $n: tipo «${v(iTipo)}» no reconocido (contacto o grupo)"; return@forEachIndexed
+            }
+            val listasFila = v(iLis).split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { Csv.normalizar(it) }
+            if (tipo in ES_GRUPO) {
+                // Grupo de WhatsApp: se reconoce por el nombre; link y forma opcionales; solo WhatsApp.
+                val nom = v(iNom)
+                if (nom.isEmpty()) { errores += "Fila $n: al grupo le falta el nombre"; return@forEachIndexed }
+                val k = Csv.normalizar(nom)
+                gruposVistos[k]?.let { errores += "Fila $n: grupo repetido en el archivo (ya está en la fila $it)"; return@forEachIndexed }
+                val link = WhatsApp.linkGrupo(v(iLink)) ?: run {
+                    errores += "Fila $n: el link del grupo tiene que ser https://chat.whatsapp.com/…"; return@forEachIndexed
+                }
+                gruposVistos[k] = n
+                val forma = leerForma(v(iForma))
+                if (forma == null && v(iForma).isNotEmpty()) avisos += "Fila $n: forma «${v(iForma)}» no reconocida (link o compartir): queda como está"
+                val existente = gruposActuales[k]
+                if (forma == FormaGrupo.LINK && link.isEmpty() && existente?.link.isNullOrBlank())
+                    avisos += "Fila $n: «$nom» va por link pero no tiene link: se manda por Compartir"
+                if (v(iNum).isNotEmpty()) avisos += "Fila $n: «$nom» es un grupo: el número no se usa"
+                if (leerModo(v(iModo))?.sms == true) avisos += "Fila $n: «$nom» es un grupo: va solo por WhatsApp (no SMS)"
+                listasFila.forEach { l -> Csv.normalizar(l).let { kl -> if (kl !in listasActuales) listasNuevas.putIfAbsent(kl, l) } }
+                ok += Fila(n, "", nom, listasFila, Csv.normalizar(v(iDef)) in SI, existente, null,
+                    Csv.valoresVariables(f, vars), grupo = true, link = link, forma = forma)
+                return@forEachIndexed
+            }
             val crudo = v(iNum)
             when {
                 crudo.isEmpty() -> { errores += "Fila $n: falta el número"; return@forEachIndexed }
@@ -178,7 +226,7 @@ object CsvContactos {
             vistos[numero]?.let { errores += "Fila $n: número repetido en el archivo (ya está en la fila $it)"; return@forEachIndexed }
             vistos[numero] = n
             if (numero.length <= 10) avisos += "Fila $n: $crudo parece no tener código de país (en Argentina, 549…)"
-            val listas = v(iLis).split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { Csv.normalizar(it) }
+            val listas = listasFila
             listas.forEach { l -> Csv.normalizar(l).let { k -> if (k !in listasActuales) listasNuevas.putIfAbsent(k, l) } }
             val modo = leerModo(v(iModo))
             if (modo == null && v(iModo).isNotEmpty()) avisos += "Fila $n: modo «${v(iModo)}» no reconocido (whatsapp, sms o ambos): queda como está"
@@ -195,8 +243,20 @@ object CsvContactos {
         val idPorFila = mutableMapOf<Int, Int>()
         var actualizados = 0
         a.filas.forEach { f ->
-            val i = contactos.indexOfFirst { it.numeroWhatsapp() == f.numero }
-            if (i >= 0) {
+            val i = if (f.grupo) contactos.indexOfFirst { it.grupo && Csv.normalizar(it.nombre) == Csv.normalizar(f.nombre) }
+                    else contactos.indexOfFirst { !it.grupo && it.numeroWhatsapp() == f.numero }
+            if (f.grupo && i >= 0) {
+                val c = contactos[i]
+                // Celda vacía no borra: link, forma y valores quedan como estaban.
+                val nuevo = c.copy(link = f.link.ifBlank { c.link }, forma = f.forma ?: c.forma,
+                    porDefecto = c.porDefecto || f.porDefecto, datos = c.datos + f.datos)
+                if (nuevo != c) { contactos[i] = nuevo; actualizados++ }
+                idPorFila[f.fila] = c.id
+            } else if (f.grupo) {
+                contactos += Contacto(proximo, f.nombre, "", f.porDefecto, ModoEnvio.WHATSAPP, f.datos,
+                    grupo = true, link = f.link, forma = f.forma)
+                idPorFila[f.fila] = proximo++
+            } else if (i >= 0) {
                 val c = contactos[i]
                 val nuevo = c.copy(nombre = f.nombre.ifBlank { c.nombre }, porDefecto = c.porDefecto || f.porDefecto,
                     modo = f.modo ?: c.modo, datos = c.datos + f.datos)   // celda vacía no borra el valor
@@ -241,11 +301,16 @@ object CsvContactos {
     fun exportar(ctx: Context): String {
         val listas = Listas.ordenadas(ctx)
         val vars = Variables.propiasDeContactos(ctx)
-        val filas = mutableListOf(listOf("numero", "nombre", "lista", "default", "modo") + vars)
+        val hayGrupos = Contactos.todos(ctx).any { it.grupo }
+        val extra = if (hayGrupos) listOf("tipo", "link", "forma") else emptyList()
+        val filas = mutableListOf(listOf("numero", "nombre", "lista", "default", "modo") + extra + vars)
         Contactos.ordenados(ctx).forEach { c ->
+            val deGrupo = if (!hayGrupos) emptyList()
+                          else if (c.grupo) listOf("grupo", c.link, escribirForma(c.formaGrupo))
+                          else listOf("contacto", "", "")
             filas += listOf(c.numero, c.nombre,
                 listas.filter { c.id in it.contactos }.joinToString(", ") { it.etiqueta },
-                if (c.porDefecto) "sí" else "no", escribirModo(c.modo)) + vars.map { c.datos[it].orEmpty() }
+                if (c.porDefecto) "sí" else "no", escribirModo(c.modo)) + deGrupo + vars.map { c.datos[it].orEmpty() }
         }
         return "﻿" + Csv.escribir(filas)   // BOM: Excel lo abre con tildes bien
     }
@@ -291,7 +356,7 @@ fun Activity.vistaPreviaImportacion(uri: Uri, alImportar: () -> Unit) {
     val detalle = StringBuilder()
     if (a.errorGeneral != null) detalle.append(a.errorGeneral)
     else {
-        detalle.append("${a.nuevos} nuevo(s) · ${a.existentes} ya existen (se actualiza el nombre) · ${a.errores.size} con error")
+        detalle.append("${a.nuevos} nuevo(s) · ${a.existentes} ya existen (se actualiza el nombre; en los grupos, link y forma) · ${a.errores.size} con error")
         if (a.listasNuevas.isNotEmpty()) detalle.append("\n\nListas nuevas: ").append(a.listasNuevas.joinToString(", "))
         if (a.variables.isNotEmpty()) detalle.append("\n\nVariables propias (columnas extra): ")
             .append(a.variables.joinToString(", ") { "{$it}" })

@@ -105,7 +105,7 @@ fun Activity.editarLista(actual: Lista?, iniciales: List<Int> = emptyList(), alG
     val marcados = actual?.contactos ?: iniciales
     val nombre = EditText(c).apply { hint = "Nombre de la lista, ej.: Familia"; setText(actual?.nombre ?: "") }
     val casillas = todos.map { k ->
-        CheckBox(c).apply { text = "${k.etiqueta} · ${k.numero}"; isChecked = k.id in marcados }
+        CheckBox(c).apply { text = "${k.etiqueta} · ${k.descripcion()}"; isChecked = k.id in marcados }
     }
     val caja = LinearLayout(c).apply {
         orientation = LinearLayout.VERTICAL

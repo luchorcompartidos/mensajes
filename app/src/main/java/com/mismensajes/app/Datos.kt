@@ -37,6 +37,19 @@ enum class ModoEnvio(val codigo: String, val texto: String) {
 }
 
 /**
+ * Cómo se le manda a un grupo de WhatsApp. WhatsApp no deja a otras apps escribir en un grupo
+ * (sin accesibilidad), así que la app abre WhatsApp y el usuario toca "Enviar", como con los contactos.
+ */
+enum class FormaGrupo(val codigo: String, val texto: String, val corto: String) {
+    LINK("L", "Por link: copia el texto y abre el grupo (pegás y enviás)", "Por link"),
+    COMPARTIR("C", "Compartir: abre WhatsApp con el texto y elegís el grupo", "Compartir");
+
+    companion object {
+        fun de(c: String?) = entries.firstOrNull { it.codigo == c }
+    }
+}
+
+/**
  * Un destinatario de un envío. [texto] solo se usa en modo "un texto por contacto".
  * [canal]: por dónde se le manda en este envío (arranca con el modo del contacto; se cambia solo para este envío).
  * [enviado]: ya se le mandó por WhatsApp. [smsEnviado]: Android confirmó su SMS.
@@ -45,11 +58,12 @@ enum class ModoEnvio(val codigo: String, val texto: String) {
  * [smsFalla]: motivo de la última falla del SMS ("" = ninguna).
  * [datos]: valores de las variables propias para este destinatario en este envío (columnas extra del CSV
  * de envíos; clave normalizada → valor). Pisan a los del contacto ([Contacto.datos]).
+ * [forma]: si es un grupo de WhatsApp, cómo se le manda en este envío ([FormaGrupo.codigo]; "" = la del grupo).
  */
 data class Destino(val contactoId: Int, val texto: String = "", val enviado: Boolean = false,
                    val canal: ModoEnvio = ModoEnvio.WHATSAPP, val smsEnviado: Boolean = false,
                    val smsOk: Boolean = false, val smsTexto: String = "", val smsFalla: String = "",
-                   val datos: Map<String, String> = emptyMap()) {
+                   val datos: Map<String, String> = emptyMap(), val forma: String = "") {
     /** Ya se decidió qué hacer con el tamaño del SMS. */
     val smsDecidido get() = smsOk || smsTexto.isNotBlank()
     val waPendiente get() = canal.whatsapp && !enviado
@@ -186,6 +200,14 @@ object Envios {
         return nuevo
     }
 
+    /** Grupo de WhatsApp: cambia cómo se le manda solo en este envío ([FormaGrupo.codigo]). */
+    fun cambiarForma(ctx: Context, id: Int, contactoId: Int, forma: FormaGrupo): Envio? {
+        val e = obtener(ctx, id) ?: return null
+        val nuevo = e.copy(destinos = e.destinos.map { if (it.contactoId == contactoId) it.copy(forma = forma.codigo) else it })
+        guardar(ctx, nuevo)
+        return nuevo
+    }
+
     /** Anota (o borra, con "") el motivo de la falla del SMS de ese contacto. */
     fun fallaSms(ctx: Context, id: Int, contactoId: Int, motivo: String): Envio? {
         val e = obtener(ctx, id) ?: return null
@@ -220,6 +242,7 @@ object Envios {
             if (it.smsTexto.isNotEmpty()) d.getJSONObject(d.length() - 1).put("st", it.smsTexto)
             if (it.smsFalla.isNotEmpty()) d.getJSONObject(d.length() - 1).put("sf", it.smsFalla)
             if (it.datos.isNotEmpty()) d.getJSONObject(d.length() - 1).put("dv", datosAJson(it.datos))
+            if (it.forma.isNotEmpty()) d.getJSONObject(d.length() - 1).put("fg", it.forma)
         }
         return JSONObject().put("id", e.id).put("titulo", e.titulo).put("modo", e.modo.codigo).put("texto", e.texto)
             .put("dest", d).put("momento", e.momento).put("alarma", e.alarma).put("activo", e.activo)
@@ -238,7 +261,8 @@ object Envios {
                 val x = d.getJSONObject(it)
                 Destino(x.getInt("c"), x.optString("t"), x.optBoolean("e", false),
                     ModoEnvio.de(x.optString("k", "W")), x.optBoolean("s", false),
-                    x.optBoolean("so", false), x.optString("st"), x.optString("sf"), datosDesdeJson(x.optJSONObject("dv")))
+                    x.optBoolean("so", false), x.optString("st"), x.optString("sf"), datosDesdeJson(x.optJSONObject("dv")),
+                    x.optString("fg"))
             },
             momento = o.getLong("momento"), alarma = o.optBoolean("alarma", false),
             activo = o.optBoolean("activo", true), cerrado = o.optBoolean("cerrado", false),
@@ -255,16 +279,32 @@ object Envios {
  * [porDefecto]: forma parte del grupo Default (se elige solo en cada envío nuevo; clave "def", como Recordatorios).
  * [datos]: valores de las variables propias (columnas extra del CSV de contactos o cargados en su ficha;
  * clave normalizada → valor, ej. "empresa" → "Acme"). Se usan en cualquier envío como {empresa}.
+ * [grupo]: es un grupo de WhatsApp (sin número; solo WhatsApp): [link] de invitación (opcional) y [forma] de envío.
  */
 data class Contacto(val id: Int, val nombre: String, val numero: String, val porDefecto: Boolean = false,
-                    val modo: ModoEnvio = ModoEnvio.WHATSAPP, val datos: Map<String, String> = emptyMap()) {
+                    val modo: ModoEnvio = ModoEnvio.WHATSAPP, val datos: Map<String, String> = emptyMap(),
+                    val grupo: Boolean = false, val link: String = "", val forma: FormaGrupo? = null) {
     val etiqueta get() = nombre.ifBlank { numero }
+
+    /** Grupo: la forma elegida; por link solo si tiene link. Sin elegir: por link si tiene link, si no Compartir. */
+    val formaGrupo: FormaGrupo get() = formaEn(null)
+
+    /** Forma para un envío: [codigo] del destino ("" = la del grupo); por link solo si tiene link. */
+    fun formaEn(codigo: String?): FormaGrupo {
+        val f = FormaGrupo.de(codigo) ?: forma ?: if (link.isNotBlank()) FormaGrupo.LINK else FormaGrupo.COMPARTIR
+        return if (f == FormaGrupo.LINK && link.isBlank()) FormaGrupo.COMPARTIR else f
+    }
+
+    /** Segundo renglón en las listas: el número, o "Grupo de WhatsApp · Por link". */
+    fun descripcion(codigoForma: String? = null) =
+        if (grupo) "Grupo de WhatsApp · ${formaEn(codigoForma).corto}" else numero
 
     /**
      * WhatsApp pide formato internacional solo con dígitos (sin "+", espacios ni guiones).
      * Celulares de Argentina escritos como 54 + 10 dígitos (sin el 9): se agrega el 9 que pide WhatsApp.
      */
     fun numeroWhatsapp(): String {
+        if (grupo) return ""
         val d = numero.filter { it.isDigit() }
         return if (d.length == 12 && d.startsWith("54") && !d.startsWith("549")) "549" + d.drop(2) else d
     }
@@ -279,7 +319,8 @@ object Contactos {
         return List(arr.length()) {
             val o = arr.getJSONObject(it)
             Contacto(o.optInt("id", 0), o.optString("nombre"), o.optString("numero"), o.optBoolean("def", false),
-                ModoEnvio.de(o.optString("modo", "W")), datosDesdeJson(o.optJSONObject("datos")))
+                ModoEnvio.de(o.optString("modo", "W")), datosDesdeJson(o.optJSONObject("datos")),
+                o.optBoolean("g", false), o.optString("link"), FormaGrupo.de(o.optString("fg")))
         }
     }
 
@@ -305,10 +346,16 @@ object Contactos {
 
     fun nuevoId(ctx: Context) = (todos(ctx).maxOfOrNull { it.id } ?: 0) + 1
 
-    /** Otro contacto con el mismo número (comparando solo dígitos), o null. */
+    /** Otro contacto con el mismo número (comparando solo dígitos), o null. Los grupos no cuentan. */
     fun duplicado(ctx: Context, numero: String, excepto: Int): Contacto? {
         val d = Contacto(0, "", numero).numeroWhatsapp()
-        return todos(ctx).firstOrNull { it.id != excepto && it.numeroWhatsapp() == d }
+        return todos(ctx).firstOrNull { it.id != excepto && !it.grupo && it.numeroWhatsapp() == d }
+    }
+
+    /** Otro grupo con el mismo nombre (sin mayúsculas ni tildes), o null. */
+    fun grupoDuplicado(ctx: Context, nombre: String, excepto: Int): Contacto? {
+        val k = Csv.normalizar(nombre)
+        return todos(ctx).firstOrNull { it.id != excepto && it.grupo && Csv.normalizar(it.nombre) == k }
     }
 
     /** Guarda la lista completa (también lo usa la importación CSV, de una sola vez). */
@@ -316,7 +363,10 @@ object Contactos {
         val arr = JSONArray()
         lista.forEach {
             arr.put(JSONObject().put("id", it.id).put("nombre", it.nombre).put("numero", it.numero).put("def", it.porDefecto)
-                .put("modo", it.modo.codigo).apply { if (it.datos.isNotEmpty()) put("datos", datosAJson(it.datos)) })
+                .put("modo", it.modo.codigo).apply {
+                    if (it.datos.isNotEmpty()) put("datos", datosAJson(it.datos))
+                    if (it.grupo) { put("g", true); put("link", it.link); it.forma?.let { f -> put("fg", f.codigo) } }
+                })
         }
         prefs(ctx).edit().putString("l", arr.toString()).commit()
     }

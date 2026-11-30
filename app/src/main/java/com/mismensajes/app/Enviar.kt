@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
@@ -66,6 +68,59 @@ object WhatsApp {
         PAQUETES[cual]?.takeIf { cual in instalados(act) }?.let { i.setPackage(it) }
         return try { act.startActivity(i); null } catch (e: ActivityNotFoundException) {
             "No se pudo abrir ${nombre(cual)} (¿está instalado?)"
+        }
+    }
+
+    private const val PREFIJO_GRUPO = "https://chat.whatsapp.com/"
+
+    /**
+     * Link de invitación de un grupo, normalizado ("https://chat.whatsapp.com/…"): "" si está vacío,
+     * o null si no es un link de grupo (acepta también sin "https://").
+     */
+    fun linkGrupo(crudo: String): String? {
+        val t = crudo.trim()
+        if (t.isEmpty()) return ""
+        val s = when {
+            t.startsWith("https://", ignoreCase = true) -> t
+            t.startsWith("http://", ignoreCase = true) -> "https://" + t.substring(7)
+            else -> "https://$t"
+        }
+        if (!s.startsWith(PREFIJO_GRUPO, ignoreCase = true)) return null
+        val resto = s.substring(PREFIJO_GRUPO.length)
+        val codigo = resto.substringBefore('?').trim('/')
+        if (codigo.length < 10 || resto.any { it.isWhitespace() }) return null
+        return PREFIJO_GRUPO + resto
+    }
+
+    /**
+     * Grupo de WhatsApp (WhatsApp no deja a otras apps escribir en un grupo):
+     * - Por link: copia el texto al portapapeles y abre el link del grupo; el usuario pega y envía.
+     * - Compartir: abre "Compartir" de WhatsApp con el texto escrito; el usuario elige el grupo y envía.
+     * Devuelve null si se abrió, o el motivo por el que no se pudo.
+     */
+    fun abrirGrupo(act: Activity, c: Contacto, forma: FormaGrupo, texto: String, cual: String): String? {
+        val paquete = PAQUETES[cual]?.takeIf { cual in instalados(act) }
+        if (forma == FormaGrupo.LINK) {
+            val portapapeles = act.getSystemService(ClipboardManager::class.java) ?: return "No se pudo copiar el texto"
+            portapapeles.setPrimaryClip(ClipData.newPlainText("Mensaje", texto))
+            val i = Intent(Intent.ACTION_VIEW, Uri.parse(c.link))
+            paquete?.let { i.setPackage(it) }
+            return try {
+                act.startActivity(i)
+                act.avisar("Texto copiado: en el grupo, mantené apretado el campo de texto → Pegar → Enviar")
+                null
+            } catch (e: ActivityNotFoundException) {
+                "No se pudo abrir el link del grupo con ${nombre(cual)} (¿está instalado?)"
+            }
+        }
+        val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, texto)
+        return try {
+            if (paquete != null) act.startActivity(i.setPackage(paquete))
+            else act.startActivity(Intent.createChooser(i, "Compartir con"))
+            act.avisar("Elegí el grupo «${c.etiqueta}» y tocá Enviar")
+            null
+        } catch (e: ActivityNotFoundException) {
+            "No se pudo abrir Compartir de ${nombre(cual)} (¿está instalado?)"
         }
     }
 }
@@ -435,7 +490,7 @@ class EnviarActivity : Activity() {
                     SmsApp.enCamino(this@EnviarActivity, e.id, d.contactoId) -> "SMS en camino"
                     else -> "SMS pendiente"
                 }
-                text = (c?.numero ?: "") + " · " + estados.joinToString(" · ")
+                text = (c?.descripcion(d.forma) ?: "") + " · " + estados.joinToString(" · ")
                 textSize = 14f
                 setTextColor(getColor(RN.color.texto2))
             })
@@ -494,19 +549,28 @@ class EnviarActivity : Activity() {
                 .show()
             return
         }
-        val error = WhatsApp.abrir(this, c.numeroWhatsapp(), Variables.aplicar(this, e.textoPara(d), c, d), cual)
+        val texto = Variables.aplicar(this, e.textoPara(d), c, d)
+        val forma = c.formaEn(d.forma)
+        val error = if (c.grupo) WhatsApp.abrirGrupo(this, c, forma, texto, cual)
+                    else WhatsApp.abrir(this, c.numeroWhatsapp(), texto, cual)
         if (error != null) { avisar(error); return }
         esperando = contactoId
-        Registro.anotar(this, "#$envioId ${WhatsApp.nombre(cual)} abierto para «${c.etiqueta}»")
+        Registro.anotar(this, "#$envioId ${WhatsApp.nombre(cual)} abierto para " +
+            if (c.grupo) "el grupo «${c.etiqueta}» (${forma.corto})" else "«${c.etiqueta}»")
     }
 
     /** Al volver de WhatsApp: ¿se envió? */
     private fun confirmar(contactoId: Int) {
         var respondido = false
         preguntando = true
-        AlertDialog.Builder(this, temaDialogo())
+        val c = Contactos.obtener(this, contactoId)
+        val d = Envios.obtener(this, envioId)?.destinos?.firstOrNull { it.contactoId == contactoId }
+        val porLink = c != null && c.grupo && c.formaEn(d?.forma) == FormaGrupo.LINK
+        val b = AlertDialog.Builder(this, temaDialogo())
             .setTitle("¿Se envió?")
-            .setMessage("¿Enviaste el mensaje a ${nombre(contactoId)}?")
+            .setMessage(if (c?.grupo == true) "¿Enviaste el mensaje al grupo ${c.etiqueta}?" +
+                            (if (porLink) "\n\nSi el link abrió «Unirse al grupo» en vez del chat, probá con Compartir." else "")
+                        else "¿Enviaste el mensaje a ${nombre(contactoId)}?")
             .setPositiveButton("Sí, enviado") { _, _ ->
                 respondido = true
                 esperando = -1
@@ -518,7 +582,15 @@ class EnviarActivity : Activity() {
             }
             .setNegativeButton("No") { _, _ -> respondido = true; esperando = -1; cadena = false }
             .setOnDismissListener { preguntando = false; if (!respondido) { esperando = -1; cadena = false } }
-            .show()
+        // Grupo por link: si el link no abrió el chat, se prueba con Compartir (queda así en este envío).
+        if (porLink) b.setNeutralButton("Probar con Compartir") { _, _ ->
+            respondido = true
+            esperando = -1
+            Registro.anotar(this, "#$envioId grupo «${c?.etiqueta}»: se cambia a Compartir en este envío")
+            Envios.cambiarForma(this, envioId, contactoId, FormaGrupo.COMPARTIR)
+            enviarA(contactoId)
+        }
+        b.show()
     }
 
     /** Vuelve a dibujar y, si ya se envió a todos, cierra el envío; si no, actualiza el progreso de la notificación. */

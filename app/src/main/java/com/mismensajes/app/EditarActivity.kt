@@ -46,6 +46,7 @@ class EditarActivity : Activity() {
     private val seleccion = mutableListOf<Int>()
     private val textos = mutableMapOf<Int, String>()          // texto por contacto
     private val canales = mutableMapOf<Int, ModoEnvio>()       // por dónde va cada destinatario (solo en este envío)
+    private val formas = mutableMapOf<Int, String>()           // grupos: cómo se manda en este envío ("" = la del grupo)
     private var detalleSms = false                             // se tocó el contador: muestra el detalle
     private val camposTexto = mutableMapOf<Int, EditText>()
     private var fecha: LocalDate = LocalDate.now()
@@ -106,7 +107,7 @@ class EditarActivity : Activity() {
             edTexto.setText(e.texto)
             seleccion += e.destinos.map { it.contactoId }
             e.destinos.forEach { if (it.texto.isNotEmpty()) textos[it.contactoId] = it.texto }
-            e.destinos.forEach { canales[it.contactoId] = it.canal }
+            e.destinos.forEach { canales[it.contactoId] = it.canal; if (it.forma.isNotEmpty()) formas[it.contactoId] = it.forma }
             val z = Tiempo.zdt(e.momento)
             fecha = z.toLocalDate()
             hora = z.toLocalTime().withSecond(0).withNano(0)
@@ -254,23 +255,34 @@ class EditarActivity : Activity() {
         findViewById<TextView>(R.id.txtContactos).text =
             if (seleccion.isEmpty()) "Ninguno elegido"
             else seleccion.joinToString("\n") { id ->
-                mapa[id]!!.let { "• ${it.etiqueta} · ${it.numero} · ${canal(id).corto}" }
-            } + "\n(tocá la lista para cambiar por dónde se envía a cada uno, solo en este envío)"
+                mapa[id]!!.let {
+                    if (it.grupo) "• ${it.etiqueta} · ${it.descripcion(formas[id])}"
+                    else "• ${it.etiqueta} · ${it.numero} · ${canal(id).corto}"
+                }
+            } + "\n(tocá la lista para cambiar por dónde se envía a cada uno, o cómo se manda a cada grupo, solo en este envío)"
         findViewById<Button>(R.id.btnContactos).text = if (seleccion.isEmpty()) "Elegir contactos" else "Cambiar contactos"
         actualizarSms()
     }
 
-    private fun canal(id: Int) = canales[id] ?: Contactos.obtener(this, id)?.modo ?: ModoEnvio.WHATSAPP
+    private fun canal(id: Int): ModoEnvio {
+        val c = Contactos.obtener(this, id)
+        if (c?.grupo == true) return ModoEnvio.WHATSAPP   // los grupos van solo por WhatsApp
+        return canales[id] ?: c?.modo ?: ModoEnvio.WHATSAPP
+    }
 
     /** Por dónde se envía a cada destinatario, solo en este envío (no cambia el contacto ni otros envíos). */
     private fun elegirCanal() {
         if (seleccion.isEmpty()) return
-        val nombres = seleccion.map { id -> "${Contactos.obtener(this, id)?.etiqueta ?: "?"} · ${canal(id).corto}" }
+        val nombres = seleccion.map { id ->
+            val c = Contactos.obtener(this, id)
+            "${c?.etiqueta ?: "?"} · " + if (c?.grupo == true) c.descripcion(formas[id]) else canal(id).corto
+        }
         AlertDialog.Builder(this, temaDialogo())
             .setTitle("¿A quién?")
             .setItems(nombres.toTypedArray()) { _, i ->
                 val id = seleccion[i]
                 val c = Contactos.obtener(this, id)
+                if (c?.grupo == true) { elegirFormaGrupo(c); return@setItems }
                 val opciones = ModoEnvio.entries.map { it.texto } + "Quitar de este envío"
                 AlertDialog.Builder(this, temaDialogo())
                     .setTitle("Enviar a ${c?.etiqueta ?: "?"} por")
@@ -285,6 +297,26 @@ class EditarActivity : Activity() {
                     .show()
             }
             .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    /** Grupo de WhatsApp: cómo se le manda solo en este envío (por link o Compartir), o quitarlo. */
+    private fun elegirFormaGrupo(c: Contacto) {
+        val opciones = FormaGrupo.entries.map { it.texto } + "Quitar de este envío"
+        AlertDialog.Builder(this, temaDialogo())
+            .setTitle("Enviar al grupo ${c.etiqueta}")
+            .setSingleChoiceItems(opciones.toTypedArray(), c.formaEn(formas[c.id]).ordinal) { d, j ->
+                d.dismiss()
+                guardarCamposTexto()
+                when {
+                    j >= FormaGrupo.entries.size -> { seleccion.remove(c.id); canales.remove(c.id); formas.remove(c.id) }
+                    FormaGrupo.entries[j] == FormaGrupo.LINK && c.link.isBlank() ->
+                        avisar("Ese grupo no tiene link de invitación: cargalo en Contactos para usar «Por link»")
+                    else -> formas[c.id] = FormaGrupo.entries[j].codigo
+                }
+                mostrarContactos(); mostrarModo()
+            }
+            .setNegativeButton("Cancelar", null)
             .show()
     }
 
@@ -584,7 +616,7 @@ class EditarActivity : Activity() {
             destinos = seleccion.map {
                 Destino(it, if (porContacto) textos[it] ?: "" else "", enviado = !deCero && previos[it]?.enviado == true,
                     canal = canal(it), smsEnviado = !deCero && previos[it]?.smsEnviado == true,
-                    datos = previos[it]?.datos ?: emptyMap())
+                    datos = previos[it]?.datos ?: emptyMap(), forma = formas[it] ?: "")
             },
             momento = momento,
             alarma = swAlarma.isChecked,
