@@ -2,7 +2,7 @@
 
 > Definiciones de funciones grandes antes de programarlas. Las decisiones resumidas están en
 > `DESARROLLO.md` (sección 4); acá queda el detalle para implementar.
-> Estado: **confirmadas** (24-11-2026); sección D (grupos de WhatsApp) definida el 30-11-2026.
+> Estado: **confirmadas** (24-11-2026); sección D (grupos de WhatsApp) definida e implementada el 30-11-2026 (v0.0.19).
 
 ---
 
@@ -116,7 +116,7 @@ Se llevan al núcleo (`Sms.kt`) las funciones de Recordatorios (`Envios.medir`, 
 
 ---
 
-## D. Grupos de WhatsApp (etapa 0.18) — **definida (30-11-2026), a implementar en el próximo chat**
+## D. Grupos de WhatsApp (etapa 0.18 → Release Patch v0.0.19) — **implementada**
 
 ### D.1 Límite de WhatsApp
 - WhatsApp no deja a otras apps leer los grupos de la cuenta ni mandar mensajes a un grupo (sin accesibilidad, descartada). La Groups API de Meta es solo para números de empresa, con grupos creados por la empresa y paga por mensaje: no sirve. Bibliotecas no oficiales: no (riesgo de bloqueo del número).
@@ -132,11 +132,12 @@ Se llevan al núcleo (`Sms.kt`) las funciones de Recordatorios (`Envios.medir`, 
 2. **Compartir**: abre "Compartir" de WhatsApp (`ACTION_SEND`, `text/plain`, con el paquete elegido) con el **texto precargado**; el usuario elige el grupo en la lista de WhatsApp y toca Enviar. No necesita link.
 - Por defecto: **Por link** si el grupo tiene link; si no, **Compartir**.
 
-### D.4 A verificar al implementar
-- Que el link de un grupo del que ya se es miembro **abra el chat** (y no solo la pantalla "Unirse"); si no, avisarlo en la app y sugerir Compartir.
-- Validar el link al guardar (empieza con `https://chat.whatsapp.com/`).
-- CSV de contactos: columnas `tipo` (contacto/grupo) y `link` — **a confirmar** (si no, los grupos se cargan solo a mano).
-- Release: **Patch v0.0.19** salvo que se indique otra (si conviene, parte A = grupo + Compartir, parte B = Por link, en Releases separadas).
+### D.4 Implementado (v0.0.19)
+- Contactos: botón "Agregar grupo de WhatsApp" (`editarGrupo`); Guardar valida sin cerrar la ventana: nombre obligatorio y sin repetir, link `https://chat.whatsapp.com/…` (acepta sin `https://`), "Por link" necesita link. El grupo es un `Contacto` con `grupo = true` (sin número; modo WhatsApp).
+- Al enviar: Por link → portapapeles + `ACTION_VIEW` del link (aviso "Texto copiado…"); Compartir → `ACTION_SEND` `text/plain` (sin WhatsApp instalado, selector de Android). "¿Se envió?" con el botón **"Probar con Compartir"** en los grupos por link, por si el link abre "Unirse" en vez del chat (queda en Compartir en ese envío).
+- Edición del envío: tocando la lista, cada grupo ofrece Por link / Compartir / Quitar, solo para ese envío (`Destino.forma`).
+- CSV de contactos: columnas `tipo` (contacto/grupo), `link` y `forma` (link/compartir), confirmadas al implementar. Grupo = por nombre; número ignorado (aviso); SMS no (aviso); celda vacía no borra link ni forma. Exportar suma esas tres columnas solo si hay grupos.
+- **A probar en el celular:** si el link de un grupo del que ya se es miembro abre el chat o solo "Unirse". Si abre "Unirse", conviene Compartir por defecto.
 
 ---
 
@@ -148,6 +149,6 @@ Se llevan al núcleo (`Sms.kt`) las funciones de Recordatorios (`Envios.medir`, 
 5. **0.15** — SMS (núcleo `Sms.kt`, modo por contacto y por envío, largo y costo): **hecha** (parte A v0.0.15, parte B v0.0.16).
 6. **0.16** — Variables desde la planilla (A.5) → Patch v0.0.17 (**hecha**).
 7. **0.17** — Mínimo Android 10 → Patch v0.0.18 (**hecha**).
-8. **0.18** — Grupos de WhatsApp (sección D): por link y por Compartir → Patch v0.0.19 (próximo chat).
+8. **0.18** — Grupos de WhatsApp (sección D): por link y por Compartir → Patch v0.0.19 (**hecha**).
 9. Después: elegir SIM, Apps Script.
 - Migración de Recordatorios al núcleo: **por ahora no**.
