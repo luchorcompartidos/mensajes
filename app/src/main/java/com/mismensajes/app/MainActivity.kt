@@ -165,7 +165,12 @@ class MainActivity : Activity() {
     private fun estado(e: Envio): String = when {
         e.pospuestoHasta > 0 -> "Pospuesto hasta el ${Tiempo.completo(e.pospuestoHasta)}"
         e.activo -> (if (e.alarma) "⏰ " else "") + Tiempo.completo(e.momento) +
-            if (e.regla.repite) "\n🔁 " + Recurrencia.texto(e.regla, e.momento, e.ocurrencias) else ""
+            (if (e.regla.repite) "\n🔁 " + Recurrencia.texto(e.regla, e.momento, e.ocurrencias) else "") +
+            (if (ProgramarWa.corresponde(e)) "\n📅 " + when (ProgramarWa.ventana(e)) {
+                ProgramarWa.Ventana.ABIERTA -> "Para programar en WhatsApp"
+                ProgramarWa.Ventana.ANTES -> "Programar en WhatsApp desde el ${Tiempo.completo(ProgramarWa.desde(e))}"
+                ProgramarWa.Ventana.TARDE -> "Ya no se puede programar en WhatsApp: se envía como siempre"
+            } else "")
         e.cerrado -> "Cerrado · era para el ${Tiempo.completo(e.momento)}"
         else -> "Vencido el ${Tiempo.completo(e.momento)}"
     }
@@ -223,8 +228,16 @@ class MainActivity : Activity() {
                 setTextColor(getColor(RN.color.texto3))
                 setPadding(0, (4 * dp).toInt(), 0, 0)
             })
+            // Programar en WhatsApp con la ventana abierta: "Programar en WhatsApp" (principal).
+            val programar = ProgramarWa.corresponde(e) && ProgramarWa.ventana(e) == ProgramarWa.Ventana.ABIERTA
+            if (programar) addView(Button(this@MainActivity, null, 0, RN.style.Boton_Principal).apply {
+                val n = if (e.pendientes.size > 1) " (${e.pendientes.size} pendientes)" else ""
+                text = "Programar en WhatsApp$n"
+                setOnClickListener { startActivity(ProgramarWa.intent(this@MainActivity, e.id)) }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = (8 * dp).toInt() })
             // Vencido con pendientes: "Enviar" (principal). Todavía programado: "Enviar ahora" (secundario).
-            if (e.puedeEnviar) addView(Button(this@MainActivity, null, 0,
+            else if (e.puedeEnviar) addView(Button(this@MainActivity, null, 0,
                 if (e.paraEnviar) RN.style.Boton_Principal else RN.style.Boton).apply {
                 val n = if (e.faltan.size > 1) " (${e.faltan.size} pendientes)" else ""
                 text = (if (e.paraEnviar) "Enviar" else "Enviar ahora") + n
@@ -237,7 +250,7 @@ class MainActivity : Activity() {
             setOnLongClickListener {
                 AlertDialog.Builder(this@MainActivity, temaDialogo())
                     .setTitle("Borrar envío")
-                    .setMessage("¿Borrar «${Envios.titulo(this@MainActivity, e)}»?")
+                    .setMessage("¿Borrar «${Envios.titulo(this@MainActivity, e)}»?" + ProgramarWa.avisoBorrar(this@MainActivity, e))
                     .setPositiveButton("Borrar") { _, _ -> borrarEnvio(e.id); actualizar() }
                     .setNegativeButton("Cancelar", null)
                     .show()

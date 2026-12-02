@@ -21,6 +21,7 @@ class AppMensajes : Application() {
         VersionGitHub.repo = "luchorcompartidos/mensajes"
         VersionGitHub.apkFijo = "programador-mensajes.apk"
         Notificador.crearCanales(this)
+        ProgramarWa.crearCanal(this)
         quitarPruebaVieja()
     }
 
@@ -40,7 +41,8 @@ object ManejadorMensajes : Manejador {
         id = e.id, titulo = Envios.titulo(ctx, e),
         texto = listOf(resumen(ctx, e), Envios.progreso(e)).filter { it.isNotBlank() }.joinToString("\n"),
         momento = e.momento,
-        activo = e.activo, alarma = e.alarma, pospuestoHasta = e.pospuestoHasta
+        activo = e.activo, alarma = e.alarma, pospuestoHasta = e.pospuestoHasta,
+        previo = ProgramarWa.previo(e)   // "Programar en WhatsApp": aviso cuando se abre la ventana de 2 semanas
     )
 
     /** Con un solo contacto y mismo texto, la notificación muestra el mensaje con las variables ya reemplazadas. */
@@ -65,9 +67,16 @@ object ManejadorMensajes : Manejador {
                 Notificador.mostrar(ctx, a, comoAlarma = a.alarma && !perdido, pospuesta = pospuesto, abrir = !perdido)
             return
         }
+        ProgramarWa.quitarAviso(ctx, e.id)   // a la hora ya no se puede programar en WhatsApp
         // Sin repetición: al vencer su fecha queda vencido (la posposición sigue aparte).
         // Con repetición: esa vez se separa en un envío aparte (es el que avisa) y el original sigue desde la próxima.
         val vez = if (e.regla.repite) separarVez(ctx, e) else e.copy(activo = false).also { Envios.guardar(ctx, it) }
+        if (e.regla.repite) ProgramarWa.revisarVentana(ctx, Envios.obtener(ctx, e.id))   // la próxima vez, si ya se puede
+        // Esta vez quedó toda programada en WhatsApp (y sin SMS por mandar): WhatsApp la manda; no hay aviso.
+        if (vez.destinos.isNotEmpty() && vez.destinos.any { it.programado } && SmsApp.faltan(ctx, vez).isEmpty()) {
+            cerrarEnvio(ctx, vez.id, "programado en WhatsApp: lo manda WhatsApp")
+            return
+        }
         // SMS automático: se mandan solos y, si no queda nadie por WhatsApp, no hay alarma ni notificación de aviso
         // (solo "SMS enviado a N de M").
         val smsSolos = !perdido && SmsApp.automatico(ctx, vez)
@@ -75,6 +84,9 @@ object ManejadorMensajes : Manejador {
             Notificador.mostrar(ctx, comoAviso(ctx, vez), comoAlarma = vez.alarma && !perdido, pospuesta = false,
                 abrir = !perdido)
     }
+
+    /** "Programar en WhatsApp": se abrió la ventana de 2 semanas. */
+    override fun alAvisoPrevio(ctx: Context, a: Aviso) = ProgramarWa.revisarVentana(ctx, Envios.obtener(ctx, a.id))
 
     override fun guardarPospuesto(ctx: Context, id: Int, hasta: Long) {
         Envios.obtener(ctx, id)?.let { Envios.guardar(ctx, it.copy(pospuestoHasta = hasta)) }

@@ -59,19 +59,22 @@ enum class FormaGrupo(val codigo: String, val texto: String, val corto: String) 
  * [datos]: valores de las variables propias para este destinatario en este envío (columnas extra del CSV
  * de envíos; clave normalizada → valor). Pisan a los del contacto ([Contacto.datos]).
  * [forma]: si es un grupo de WhatsApp, cómo se le manda en este envío ([FormaGrupo.codigo]; "" = la del grupo).
+ * [programado]: quedó programado en WhatsApp ("Programa el mensaje", modo [Envio.programarWa]) para la fecha de
+ * este envío: WhatsApp lo manda solo, así que no queda pendiente por WhatsApp.
  */
 data class Destino(val contactoId: Int, val texto: String = "", val enviado: Boolean = false,
                    val canal: ModoEnvio = ModoEnvio.WHATSAPP, val smsEnviado: Boolean = false,
                    val smsOk: Boolean = false, val smsTexto: String = "", val smsFalla: String = "",
-                   val datos: Map<String, String> = emptyMap(), val forma: String = "") {
+                   val datos: Map<String, String> = emptyMap(), val forma: String = "",
+                   val programado: Boolean = false) {
     /** Ya se decidió qué hacer con el tamaño del SMS. */
     val smsDecidido get() = smsOk || smsTexto.isNotBlank()
-    val waPendiente get() = canal.whatsapp && !enviado
+    val waPendiente get() = canal.whatsapp && !enviado && !programado
     val smsPendiente get() = canal.sms && !smsEnviado
     /** No le falta nada (por ninguno de sus canales). */
     val listo get() = !waPendiente && !smsPendiente
     /** Con las marcas en cero (para una vez nueva de un envío que se repite). */
-    fun sinEnviar() = copy(enviado = false, smsEnviado = false, smsFalla = "")
+    fun sinEnviar() = copy(enviado = false, smsEnviado = false, smsFalla = "", programado = false)
 }
 
 /** Un envío programado: uno o más contactos, un momento y el texto (común o por contacto). */
@@ -91,7 +94,8 @@ data class Envio(
     val ocurrencias: Int = 0,           // veces que ya llegó su fecha (para "terminar después de X veces")
     val origen: Int = 0,                // > 0 = es una vez separada del envío que se repite con ese id
     val autoAbrir: Boolean? = null,     // abrir WhatsApp solo a la hora del envío: null = según Ajustes
-    val smsAuto: Boolean = false        // SMS: false = "Preguntar antes" (botón Enviar SMS), true = "Automático"
+    val smsAuto: Boolean = false,       // SMS: false = "Preguntar antes" (botón Enviar SMS), true = "Automático"
+    val programarWa: Boolean = false    // modo "Programar en WhatsApp" (ver [ProgramarWa])
 ) {
     /** Sigue programado y se repite. */
     val repite: Boolean get() = activo && !cerrado && regla.repite
@@ -216,12 +220,27 @@ object Envios {
         return nuevo
     }
 
-    /** "Enviado a 1 de 3" ("" si todavía no se envió a nadie). Con SMS cuenta a los que ya no les falta nada. */
+    /**
+     * "Enviado a 1 de 3" ("" si todavía no se envió a nadie). Con SMS cuenta a los que ya no les falta nada.
+     * Los programados en WhatsApp van aparte: "Programado en WhatsApp: 2 de 3".
+     */
     fun progreso(e: Envio): String {
-        val n = if (e.usaSms) e.destinos.count { it.listo } else e.destinos.count { it.enviado }
+        val n = if (e.usaSms) e.destinos.count { it.listo && !(it.programado && !it.enviado) } else e.destinos.count { it.enviado }
         val sms = e.destinos.count { it.canal.sms }
         val detalle = if (sms > 0) " · SMS ${e.destinos.count { it.canal.sms && it.smsEnviado }} de $sms" else ""
-        return if (n == 0 && detalle.isEmpty()) "" else "Enviado a $n de ${e.destinos.size}$detalle"
+        val prog = e.destinos.count { it.programado && !it.enviado }
+        val partes = mutableListOf<String>()
+        if (n > 0 || detalle.isNotEmpty()) partes += "Enviado a $n de ${e.destinos.size}$detalle"
+        if (prog > 0) partes += "Programado en WhatsApp: $prog de ${e.destinos.count { it.canal.whatsapp }}"
+        return partes.joinToString(" · ")
+    }
+
+    /** Marca (o desmarca) ese destino como programado en WhatsApp. Devuelve el envío actualizado. */
+    fun marcarProgramado(ctx: Context, id: Int, contactoId: Int, programado: Boolean = true): Envio? {
+        val e = obtener(ctx, id) ?: return null
+        val nuevo = e.copy(destinos = e.destinos.map { if (it.contactoId == contactoId) it.copy(programado = programado) else it })
+        guardar(ctx, nuevo)
+        return nuevo
     }
 
     fun resumenTexto(e: Envio) =
@@ -243,12 +262,13 @@ object Envios {
             if (it.smsFalla.isNotEmpty()) d.getJSONObject(d.length() - 1).put("sf", it.smsFalla)
             if (it.datos.isNotEmpty()) d.getJSONObject(d.length() - 1).put("dv", datosAJson(it.datos))
             if (it.forma.isNotEmpty()) d.getJSONObject(d.length() - 1).put("fg", it.forma)
+            if (it.programado) d.getJSONObject(d.length() - 1).put("pw", true)
         }
         return JSONObject().put("id", e.id).put("titulo", e.titulo).put("modo", e.modo.codigo).put("texto", e.texto)
             .put("dest", d).put("momento", e.momento).put("alarma", e.alarma).put("activo", e.activo)
             .put("cerrado", e.cerrado).put("posp", e.pospuestoHasta).put("wa", e.whatsapp)
             .put("ocurr", e.ocurrencias).put("origen", e.origen).put("smsAuto", e.smsAuto)
-            .apply { e.autoAbrir?.let { put("auto", it) } }
+            .apply { e.autoAbrir?.let { put("auto", it) }; if (e.programarWa) put("pwa", true) }
             .let { e.regla.ponerEn(it) }
     }
 
@@ -262,14 +282,15 @@ object Envios {
                 Destino(x.getInt("c"), x.optString("t"), x.optBoolean("e", false),
                     ModoEnvio.de(x.optString("k", "W")), x.optBoolean("s", false),
                     x.optBoolean("so", false), x.optString("st"), x.optString("sf"), datosDesdeJson(x.optJSONObject("dv")),
-                    x.optString("fg"))
+                    x.optString("fg"), x.optBoolean("pw", false))
             },
             momento = o.getLong("momento"), alarma = o.optBoolean("alarma", false),
             activo = o.optBoolean("activo", true), cerrado = o.optBoolean("cerrado", false),
             pospuestoHasta = o.optLong("posp", 0), whatsapp = o.optString("wa"),
             regla = Regla.desde(o), ocurrencias = o.optInt("ocurr", 0), origen = o.optInt("origen", 0),
             autoAbrir = if (o.has("auto")) o.optBoolean("auto") else null,
-            smsAuto = o.optBoolean("smsAuto", false)
+            smsAuto = o.optBoolean("smsAuto", false),
+            programarWa = o.optBoolean("pwa", false)
         )
     }
 }

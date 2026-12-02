@@ -18,6 +18,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.mis.nucleo.Apertura
 import com.mis.nucleo.Notificador
 import com.mis.nucleo.Programador
 import com.mis.nucleo.Recurrencia
@@ -157,6 +158,7 @@ object AjustesApp {
 /** Cierra un envío (igual que "Hecho"): cancela alarmas y posposición, quita la notificación y sale del núcleo. */
 fun cerrarEnvio(ctx: Context, id: Int, motivo: String) {
     Programador.quitar(ctx, id)
+    ProgramarWa.quitarAviso(ctx, id)
     Envios.obtener(ctx, id)?.let { Envios.guardar(ctx, it.copy(activo = false, cerrado = true, pospuestoHasta = 0)) }
     Registro.anotar(ctx, "#$id envío cerrado ($motivo)")
 }
@@ -174,17 +176,19 @@ fun separarVez(ctx: Context, e: Envio): Envio {
     val siguiente = if (e.regla.limite in 1..veces) null
                     else Recurrencia.siguiente(e.regla, e.momento, maxOf(ahora, e.momento))
     val sinEnviar = e.destinos.map { it.sinEnviar() }
+    // La vez que se separa conserva lo programado en WhatsApp para esa fecha; la próxima vez arranca de cero.
+    val deEstaVez = e.destinos.map { it.sinEnviar().copy(programado = it.programado) }
     if (siguiente == null) {
-        val ultima = e.copy(activo = false, ocurrencias = veces, destinos = sinEnviar)
+        val ultima = e.copy(activo = false, ocurrencias = veces, destinos = deEstaVez)
         Envios.guardar(ctx, ultima)
         Programador.cancelar(ctx, e.id, incluirPospuesto = false)
         Registro.anotar(ctx, "#${e.id} última vez (${Tiempo.completo(e.momento)}): ya no se repite")
         return ultima
     }
     val vez = e.copy(id = Envios.nuevoId(ctx), activo = false, cerrado = false, pospuestoHasta = 0,
-        destinos = sinEnviar, regla = Regla.NINGUNA, ocurrencias = 0, origen = e.id)
+        destinos = deEstaVez, regla = Regla.NINGUNA, ocurrencias = 0, origen = e.id)
     Envios.guardar(ctx, vez)
-    val sigue = e.copy(momento = siguiente, ocurrencias = veces)
+    val sigue = e.copy(momento = siguiente, ocurrencias = veces, destinos = sinEnviar)
     Envios.guardar(ctx, sigue)
     Registro.anotar(ctx, "#${e.id} vez del ${Tiempo.completo(e.momento)} separada como #${vez.id}")
     Programador.programar(ctx, ManejadorMensajes.comoAviso(ctx, sigue))
@@ -205,6 +209,8 @@ class EnviarActivity : Activity() {
         const val EXTRA_SMS = "sms"
         /** Al abrirse, abre la app de SMS para ese contacto (botón "Abrir app de SMS" del aviso de falla). */
         const val EXTRA_APP_SMS = "app_sms"
+        /** "Programar en WhatsApp": al abrirse, abre WhatsApp con el primer pendiente para programarlo. */
+        const val EXTRA_PROGRAMAR = "programar"
         private const val PEDIDO_SMS = 5
     }
 
@@ -222,6 +228,11 @@ class EnviarActivity : Activity() {
     private var esperando = -1      // contacto al que se le abrió WhatsApp (falta confirmar si se envió)
     private var terminado = false   // se envió a todos en esta pantalla
     private var preguntando = false // el diálogo "¿Se envió?" está abierto
+    // "Programar en WhatsApp"
+    private var progAuto = false        // falta abrir WhatsApp con el primer pendiente para programarlo
+    private var cadenaProg = false      // tras "Sí, programado" sigue con el próximo
+    private var esperandoProg = -1      // contacto al que se le abrió WhatsApp para programar (falta confirmar)
+    private var sinBurbujaOk = false    // ya se avisó que falta el permiso de la burbuja: se sigue sin ella
 
     override fun onCreate(estado: Bundle?) {
         super.onCreate(estado)
@@ -234,6 +245,10 @@ class EnviarActivity : Activity() {
         pedirSms = estado == null && intent.getBooleanExtra(EXTRA_SMS, false)
         abrirAppSms = if (estado == null) intent.getIntExtra(EXTRA_APP_SMS, -1) else -1
         esperandoSms = estado?.getInt("esperandoSms", -1) ?: -1
+        esperandoProg = estado?.getInt("esperandoProg", -1) ?: -1
+        cadenaProg = estado?.getBoolean("cadenaProg", false) ?: false
+        progAuto = estado == null && intent.getBooleanExtra(EXTRA_PROGRAMAR, false)
+        if (progAuto) ProgramarWa.quitarAviso(this, envioId)
         if (estado == null && auto) Registro.anotar(this, "#$envioId apertura automática: se abrió la pantalla de envío")
         // Si la alarma está sonando, se calla (la notificación queda en la bandeja).
         if (Notificador.sonando(this, envioId)) Notificador.silenciar(this, envioId)
@@ -247,6 +262,10 @@ class EnviarActivity : Activity() {
         if (id != envioId) { envioId = id; esperando = -1; terminado = false; cadena = false }
         if (nuevo.getBooleanExtra(EXTRA_SMS, false)) pedirSms = true
         nuevo.getIntExtra(EXTRA_APP_SMS, -1).takeIf { it != -1 }?.let { abrirAppSms = it }
+        if (nuevo.getBooleanExtra(EXTRA_PROGRAMAR, false) && esperando == -1 && esperandoProg == -1 && !preguntando) {
+            progAuto = true
+            ProgramarWa.quitarAviso(this, envioId)
+        }
         if (nuevo.getBooleanExtra(EXTRA_AUTO, false) && esperando == -1 && !preguntando) {
             auto = true
             cadena = true
@@ -262,10 +281,13 @@ class EnviarActivity : Activity() {
         salida.putBoolean("terminado", terminado)
         salida.putBoolean("auto", auto)
         salida.putBoolean("cadena", cadena)
+        salida.putInt("esperandoProg", esperandoProg)
+        salida.putBoolean("cadenaProg", cadenaProg)
     }
 
     override fun onResume() {
         super.onResume()
+        Burbuja.quitar(this)
         val e = Envios.obtener(this, envioId)
         if (e == null || (e.cerrado && !terminado)) {
             avisar(if (e == null) "El envío ya no existe" else "Este envío ya está cerrado")
@@ -277,6 +299,8 @@ class EnviarActivity : Activity() {
         if (abrirAppSms != -1) { val c = abrirAppSms; abrirAppSms = -1; appSms(c) }
         else if (esperandoSms != -1 && !preguntando) confirmarSms(esperandoSms)
         else if (esperando != -1 && !preguntando) confirmar(esperando)
+        else if (esperandoProg != -1 && !preguntando) confirmarProg(esperandoProg)
+        else if (progAuto && !preguntando) { progAuto = false; programarSiguiente() }
         else if (auto && !preguntando) {
             auto = false
             e.pendientes.firstOrNull()?.let { enviarA(it.contactoId) } ?: run { cadena = false }
@@ -294,7 +318,7 @@ class EnviarActivity : Activity() {
             e.activo -> "Programado para el ${Tiempo.completo(e.momento)}. Enviar ahora no cancela la " +
                 "programación: si queda alguien sin enviar, el aviso suena igual a esa hora."
             else -> "Venció el ${Tiempo.completo(e.momento)}"
-        }
+        } + detalleProgramar(e)
         findViewById<TextView>(R.id.enProgreso).text = Envios.progreso(e).ifBlank { "Enviado a 0 de ${e.destinos.size}" }
 
         val lista = findViewById<LinearLayout>(R.id.enLista)
@@ -304,12 +328,25 @@ class EnviarActivity : Activity() {
             .apply { topMargin = (8 * dp).toInt() }) }
 
         val siguiente = e.pendientes.firstOrNull()
+        val ventana = ProgramarWa.ventana(e)
         findViewById<Button>(R.id.enSiguiente).apply {
             visibility = if (siguiente == null) View.GONE else View.VISIBLE
             if (siguiente != null) {
                 val n = e.destinos.indexOf(siguiente) + 1
-                text = "Enviar a ${nombre(siguiente.contactoId)} ($n de ${e.destinos.size})"
-                setOnClickListener { enviarA(siguiente.contactoId) }
+                when {
+                    !ProgramarWa.corresponde(e) || ventana == ProgramarWa.Ventana.TARDE -> {
+                        text = "Enviar a ${nombre(siguiente.contactoId)} ($n de ${e.destinos.size})"
+                        setOnClickListener { enviarA(siguiente.contactoId) }
+                    }
+                    ventana == ProgramarWa.Ventana.ABIERTA -> {
+                        text = "Programar en WhatsApp: ${nombre(siguiente.contactoId)} ($n de ${e.destinos.size})"
+                        setOnClickListener { cadenaProg = true; programarA(siguiente.contactoId) }
+                    }
+                    else -> {
+                        text = "Programar en WhatsApp (desde el ${Tiempo.completo(ProgramarWa.desde(e))})"
+                        setOnClickListener { avisar(textoAntes(e)) }
+                    }
+                }
             }
         }
         mostrarBotonSms(e)
@@ -483,7 +520,11 @@ class EnviarActivity : Activity() {
             })
             addView(TextView(this@EnviarActivity).apply {
                 val estados = mutableListOf<String>()
-                if (d.canal.whatsapp) estados += if (d.enviado) "WhatsApp enviado" else "WhatsApp pendiente"
+                if (d.canal.whatsapp) estados += when {
+                    d.enviado -> "WhatsApp enviado"
+                    d.programado -> "Programado en WhatsApp"
+                    else -> "WhatsApp pendiente"
+                }
                 if (d.canal.sms) estados += when {
                     d.smsEnviado -> "SMS enviado"
                     d.smsFalla.isNotEmpty() -> "SMS no salió (${d.smsFalla})"
@@ -497,7 +538,9 @@ class EnviarActivity : Activity() {
             if (e.modo == ModoTexto.POR_CONTACTO || Variables.usa(e.texto)) addView(TextView(this@EnviarActivity).apply {
                 val propias = Variables.propias(this@EnviarActivity)
                 val faltan = Variables.faltantes(e.textoPara(d), Variables.datos(c, d), propias)
-                text = Variables.aplicar(e.textoPara(d), c, java.time.ZonedDateTime.now(), Variables.datos(c, d), propias) +
+                // Programar en WhatsApp: las variables toman la fecha y hora programadas.
+                val ahora = if (e.programarWa && e.activo) Tiempo.zdt(e.momento) else java.time.ZonedDateTime.now()
+                text = Variables.aplicar(e.textoPara(d), c, ahora, Variables.datos(c, d), propias) +
                     if (faltan.isEmpty() || d.listo) "" else "\n⚠ Sin valor: ${faltan.joinToString(", ")} (se envía vacío)"
                 textSize = 14f
                 maxLines = if (faltan.isEmpty() || d.listo) 2 else 4
@@ -518,6 +561,8 @@ class EnviarActivity : Activity() {
                         .setNegativeButton("Cancelar", null)
                         .show()
                 }
+                else if (!d.enviado && e.programarWa && (d.programado || ProgramarWa.ventana(e) != ProgramarWa.Ventana.TARDE))
+                    opcionesProgramar(e, d)
                 else if (!d.enviado) enviarA(d.contactoId)
                 else AlertDialog.Builder(this@EnviarActivity, temaDialogo())
                     .setTitle("Ya enviado")
@@ -595,14 +640,155 @@ class EnviarActivity : Activity() {
 
     /** Vuelve a dibujar y, si ya se envió a todos, cierra el envío; si no, actualiza el progreso de la notificación. */
     private fun revisar(e: Envio) {
-        if (SmsApp.faltan(this, e).isEmpty() && !e.cerrado) {
-            cerrarEnvio(this, envioId, "enviado a todos")
+        val faltan = SmsApp.faltan(this, e)
+        val programados = e.destinos.any { it.programado && !it.enviado }
+        if (faltan.isEmpty() && !e.cerrado && e.repite) {
+            // Envío que se repite: esta vez quedó programada en WhatsApp; el envío sigue para las próximas.
+            Programador.programar(this, ManejadorMensajes.comoAviso(this, e), registrar = false)
+            ProgramarWa.quitarAviso(this, envioId)
+            avisar("Esta vez quedó programada en WhatsApp. El envío sigue para las próximas veces.")
+        } else if (faltan.isEmpty() && !e.cerrado) {
+            cerrarEnvio(this, envioId, if (programados) "programado en WhatsApp" else "enviado a todos")
             terminado = true
-            avisar("Enviado a todos. Envío cerrado.")
+            avisar(if (programados) "Listo: WhatsApp lo manda el ${ProgramarWa.cuando(e)}. Envío cerrado."
+                   else "Enviado a todos. Envío cerrado.")
         } else if (!e.cerrado) {
             Notificador.actualizar(this, envioId)
+            // Programado: el aviso de "ya podés programarlo" (aviso previo) se recalcula con los que quedan.
+            if (e.activo && e.programarWa) Programador.programar(this, ManejadorMensajes.comoAviso(this, e), registrar = false)
         }
         Envios.obtener(this, envioId)?.let { mostrar(it) }
+    }
+
+    // ---------- Programar en WhatsApp ----------
+
+    private fun textoAntes(e: Envio) = "WhatsApp deja programar hasta 2 semanas antes: se puede desde el " +
+        "${Tiempo.completo(ProgramarWa.desde(e))}. Ese día te aviso."
+
+    /** Renglón extra del detalle cuando el envío está en modo "Programar en WhatsApp". */
+    private fun detalleProgramar(e: Envio): String {
+        if (!e.programarWa || !e.activo || e.cerrado) return ""
+        return "\n\nProgramar en WhatsApp: " + when (ProgramarWa.ventana(e)) {
+            ProgramarWa.Ventana.ABIERTA -> if (e.pendientes.isEmpty()) "todo programado; WhatsApp lo manda a esa hora."
+                else "en WhatsApp, mantené apretado ➤ y elegí ${ProgramarWa.cuando(e)}. Desde ahí WhatsApp lo manda " +
+                    "solo, aunque el celular esté apagado."
+            ProgramarWa.Ventana.ANTES -> textoAntes(e)
+            ProgramarWa.Ventana.TARDE -> "faltan menos de 10 minutos y WhatsApp ya no deja programarlo; se envía como siempre."
+        }
+    }
+
+    /** Abre WhatsApp con el primer pendiente para programarlo (desde el aviso o la tarjeta de la lista). */
+    private fun programarSiguiente() {
+        val e = Envios.obtener(this, envioId) ?: return
+        val primero = e.pendientes.firstOrNull() ?: run { avisar("No queda nadie por programar"); return }
+        when (ProgramarWa.ventana(e)) {
+            ProgramarWa.Ventana.ABIERTA -> { cadenaProg = true; programarA(primero.contactoId) }
+            ProgramarWa.Ventana.ANTES -> avisar(textoAntes(e))
+            ProgramarWa.Ventana.TARDE -> avisar("Ya no se puede programar en WhatsApp (faltan menos de 10 minutos): " +
+                "se envía como siempre")
+        }
+    }
+
+    /** Toque en un contacto de un envío en modo programar. */
+    private fun opcionesProgramar(e: Envio, d: Destino) {
+        val b = AlertDialog.Builder(this, temaDialogo()).setTitle(nombre(d.contactoId))
+        if (d.programado) {
+            b.setMessage("Programado en WhatsApp para el ${ProgramarWa.cuando(e)}. Si lo borraste o lo cambiaste en " +
+                    "WhatsApp, quitá la marca.")
+                .setPositiveButton("Quitar la marca") { _, _ ->
+                    Envios.marcarProgramado(this, envioId, d.contactoId, false)?.let { revisar(it) }
+                }
+                .setNeutralButton("Enviar ahora") { _, _ -> enviarA(d.contactoId) }
+        } else if (ProgramarWa.ventana(e) == ProgramarWa.Ventana.ABIERTA) {
+            b.setMessage("¿Programarlo en WhatsApp para el ${ProgramarWa.cuando(e)} o enviarlo ahora?")
+                .setPositiveButton("Programar en WhatsApp") { _, _ -> cadenaProg = false; programarA(d.contactoId) }
+                .setNeutralButton("Enviar ahora") { _, _ -> enviarA(d.contactoId) }
+        } else {
+            b.setMessage(textoAntes(e) + "\n\n¿Enviarlo ahora?")
+                .setPositiveButton("Enviar ahora") { _, _ -> enviarA(d.contactoId) }
+        }
+        b.setNegativeButton("Cancelar", null).show()
+    }
+
+    /** Abre WhatsApp con el texto (variables con la fecha programada) y muestra la burbuja con la fecha y hora. */
+    private fun programarA(contactoId: Int, elegido: String? = null) {
+        val e = Envios.obtener(this, envioId) ?: return
+        val d = e.destinos.firstOrNull { it.contactoId == contactoId } ?: return
+        val c = Contactos.obtener(this, contactoId) ?: run { avisar("Ese contacto ya no existe"); return }
+        if (ProgramarWa.ventana(e) != ProgramarWa.Ventana.ABIERTA) {
+            cadenaProg = false
+            avisar(if (ProgramarWa.ventana(e) == ProgramarWa.Ventana.ANTES) textoAntes(e)
+                   else "Ya no se puede programar en WhatsApp: se envía como siempre")
+            mostrar(e)
+            return
+        }
+        val cual = elegido ?: WhatsApp.cual(this, e) ?: run {
+            val opciones = listOf(WhatsApp.COMUN, WhatsApp.BUSINESS)
+            AlertDialog.Builder(this, temaDialogo())
+                .setTitle("Programar para ${c.etiqueta} con")
+                .setItems(opciones.map { WhatsApp.nombre(it) }.toTypedArray()) { _, i -> programarA(contactoId, opciones[i]) }
+                .setNegativeButton("Cancelar") { _, _ -> cadenaProg = false }
+                .show()
+            return
+        }
+        val forma = c.formaEn(d.forma)
+        val indicacion = ProgramarWa.indicacion(c, if (c.grupo) forma else null, e)
+        if (!Burbuja.permitida(this) && !sinBurbujaOk) {
+            AlertDialog.Builder(this, temaDialogo())
+                .setTitle("Burbuja sobre WhatsApp")
+                .setMessage("Para ver la fecha y hora encima de WhatsApp, la app necesita el permiso «Mostrar sobre " +
+                    "otras apps» (el mismo de la apertura automática).\n\nSin la burbuja: $indicacion.")
+                .setPositiveButton("Dar permiso") { _, _ -> runCatching { startActivity(Apertura.intentPermiso(this)) } }
+                .setNeutralButton("Abrir WhatsApp igual") { _, _ -> sinBurbujaOk = true; programarA(contactoId, cual) }
+                .setNegativeButton("Cancelar") { _, _ -> cadenaProg = false }
+                .show()
+            return
+        }
+        val texto = Variables.aplicar(this, e.textoPara(d), c, d, Tiempo.zdt(e.momento))
+        val error = if (c.grupo) WhatsApp.abrirGrupo(this, c, forma, texto, cual)
+                    else WhatsApp.abrir(this, c.numeroWhatsapp(), texto, cual)
+        if (error != null) { avisar(error); cadenaProg = false; return }
+        esperandoProg = contactoId
+        if (!Burbuja.mostrar(this, indicacion)) avisar(indicacion)
+        Registro.anotar(this, "#$envioId ${WhatsApp.nombre(cual)} abierto para programar " +
+            (if (c.grupo) "el grupo «${c.etiqueta}» (${forma.corto})" else "«${c.etiqueta}»") + " para el ${ProgramarWa.cuando(e)}")
+    }
+
+    /** Al volver de WhatsApp: ¿quedó programado? */
+    private fun confirmarProg(contactoId: Int) {
+        var respondido = false
+        val e = Envios.obtener(this, envioId) ?: run { esperandoProg = -1; return }
+        preguntando = true
+        val c = Contactos.obtener(this, contactoId)
+        val compartir = c != null && c.grupo &&
+            c.formaEn(e.destinos.firstOrNull { it.contactoId == contactoId }?.forma) == FormaGrupo.COMPARTIR
+        fun seguir() {
+            if (!cadenaProg) return
+            val sig = Envios.obtener(this, envioId)?.takeIf { !it.cerrado && ProgramarWa.ventana(it) == ProgramarWa.Ventana.ABIERTA }
+                ?.pendientes?.firstOrNull()
+            if (sig != null) programarA(sig.contactoId) else cadenaProg = false
+        }
+        AlertDialog.Builder(this, temaDialogo())
+            .setTitle("¿Quedó programado?")
+            .setMessage("¿Programaste en WhatsApp el mensaje a ${nombre(contactoId)} para el ${ProgramarWa.cuando(e)}?" +
+                if (compartir) "\n\nSi Compartir lo mandó directo, tocá «Se envió ya»." else "")
+            .setPositiveButton("Sí, programado") { _, _ ->
+                respondido = true
+                esperandoProg = -1
+                Registro.anotar(this, "#$envioId programado en WhatsApp para «${nombre(contactoId)}»")
+                Envios.marcarProgramado(this, envioId, contactoId)?.let { revisar(it) }
+                seguir()
+            }
+            .setNeutralButton("Se envió ya") { _, _ ->
+                respondido = true
+                esperandoProg = -1
+                Registro.anotar(this, "#$envioId enviado a «${nombre(contactoId)}» (al intentar programarlo)")
+                Envios.marcarEnviado(this, envioId, contactoId)?.let { revisar(it) }
+                seguir()
+            }
+            .setNegativeButton("No") { _, _ -> respondido = true; esperandoProg = -1; cadenaProg = false }
+            .setOnDismissListener { preguntando = false; if (!respondido) { esperandoProg = -1; cadenaProg = false } }
+            .show()
     }
 
     private fun cerrar() {

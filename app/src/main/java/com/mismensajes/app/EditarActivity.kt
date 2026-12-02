@@ -63,6 +63,8 @@ class EditarActivity : Activity() {
     private lateinit var txtSms: TextView
     private var autoAbrir: Boolean? = null                     // apertura automática: null = según Ajustes
     private var smsAuto = false                                // SMS: false = "Preguntar antes", true = "Automático"
+    private var programarWa = false                            // modo "Programar en WhatsApp"
+    private var programadosOk = false                          // ya se avisó qué hacer con lo programado en WhatsApp
     private lateinit var btnSmsAuto: Button
     private var ultimoCampo: EditText? = null                  // campo de texto donde se inserta la variable
 
@@ -114,6 +116,7 @@ class EditarActivity : Activity() {
             swAlarma.isChecked = e.alarma
             autoAbrir = e.autoAbrir
             smsAuto = e.smsAuto
+            programarWa = e.programarWa
             mostrarRegla(e.regla)
             findViewById<TextView>(R.id.estadoEnvio).apply {
                 val t = estadoParaEditar(e)
@@ -155,6 +158,8 @@ class EditarActivity : Activity() {
         findViewById<Button>(R.id.btnGuardar).setOnClickListener { guardar() }
         findViewById<Button>(R.id.btnAutoAbrir).setOnClickListener { elegirAutoAbrir() }
         mostrarAutoAbrir()
+        findViewById<Button>(R.id.btnProgramarWa).setOnClickListener { elegirProgramarWa() }
+        mostrarProgramarWa()
         mostrarContactos()
         mostrarModo()
         mostrarFechaHora()
@@ -530,6 +535,24 @@ class EditarActivity : Activity() {
             "Abrir WhatsApp automáticamente: " + AjustesApp.textoAutoAbrir(this, autoAbrir)
     }
 
+    private fun mostrarProgramarWa() {
+        findViewById<Button>(R.id.btnProgramarWa).text = "Programar en WhatsApp: " +
+            if (programarWa) "Sí (WhatsApp lo manda solo, aunque el celular esté apagado)" else "No (aviso y envío desde la app)"
+    }
+
+    private fun elegirProgramarWa() {
+        val opciones = arrayOf("No: a la hora avisa la app y enviás desde WhatsApp (como siempre)",
+            "Sí: lo dejás programado en WhatsApp con «Programa el mensaje» (mantener apretado ➤). Se puede desde " +
+                "2 semanas antes hasta 10 minutos antes; si falta más, la app te avisa cuando se pueda.")
+        AlertDialog.Builder(this, temaDialogo())
+            .setTitle("Programar en WhatsApp")
+            .setSingleChoiceItems(opciones, if (programarWa) 1 else 0) { d, i ->
+                programarWa = i == 1; mostrarProgramarWa(); d.dismiss()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
     private fun mostrarSmsAuto(visible: Boolean) {
         btnSmsAuto.visibility = if (visible) View.VISIBLE else View.GONE
         btnSmsAuto.text = "SMS: " + (if (smsAuto) "Automático (se mandan solos a la hora)" else "Preguntar antes (botón «Enviar SMS»)") +
@@ -607,7 +630,7 @@ class EditarActivity : Activity() {
         // Se conservan las marcas de "enviado" (para reprogramar solo los pendientes), salvo que ya se
         // hubiera enviado a todos: entonces es una vuelta nueva y se empieza de cero.
         val previos = original?.destinos?.associateBy { it.contactoId } ?: emptyMap()
-        val deCero = previos.isNotEmpty() && previos.values.all { it.listo }
+        val deCero = previos.isNotEmpty() && previos.values.all { it.listo } && original?.activo != true
         val e = Envio(
             id = id,
             titulo = edTitulo.text.toString().trim(),
@@ -616,7 +639,8 @@ class EditarActivity : Activity() {
             destinos = seleccion.map {
                 Destino(it, if (porContacto) textos[it] ?: "" else "", enviado = !deCero && previos[it]?.enviado == true,
                     canal = canal(it), smsEnviado = !deCero && previos[it]?.smsEnviado == true,
-                    datos = previos[it]?.datos ?: emptyMap(), forma = formas[it] ?: "")
+                    datos = previos[it]?.datos ?: emptyMap(), forma = formas[it] ?: "",
+                    programado = !deCero && previos[it]?.programado == true)
             },
             momento = momento,
             alarma = swAlarma.isChecked,
@@ -625,8 +649,9 @@ class EditarActivity : Activity() {
             ocurrencias = ocurrencias,
             origen = original?.origen ?: 0,
             autoAbrir = autoAbrir,
-            smsAuto = smsAuto
-        )
+            smsAuto = smsAuto,
+            programarWa = programarWa
+        ).let { sinProgramadosViejos(it) ?: return }
         // SMS automático: el permiso y el control "se dividiría en N partes" se hacen ahora,
         // porque a la hora del envío no hay nadie para responder.
         val conSms = e.destinos.filter { it.canal.sms && !it.smsEnviado }
@@ -647,22 +672,76 @@ class EditarActivity : Activity() {
         programar(e)
     }
 
+    /**
+     * Lo ya programado en WhatsApp con otra fecha u otro texto (o de un contacto que se quitó) queda viejo:
+     * se avisa que hay que borrarlo o editarlo en WhatsApp y esos destinos vuelven a pendientes.
+     * Devuelve null si se está mostrando el aviso (se guarda al confirmarlo).
+     */
+    private fun sinProgramadosViejos(e: Envio): Envio? {
+        val o = original ?: return e
+        val previos = o.destinos.associateBy { it.contactoId }
+        val cambiados = e.destinos.filter { d ->
+            val p = previos[d.contactoId]
+            d.programado && p != null && (o.momento != e.momento || o.textoPara(p) != e.textoPara(d))
+        }.map { it.contactoId }
+        val quitados = o.destinos.filter { it.programado && !it.enviado && e.destinos.none { d -> d.contactoId == it.contactoId } }
+            .map { it.contactoId }
+        val limpio = e.copy(destinos = e.destinos.map { if (it.contactoId in cambiados) it.copy(programado = false) else it })
+        if ((cambiados.isEmpty() && quitados.isEmpty()) || programadosOk) return limpio
+        fun nombres(ids: List<Int>) = ids.joinToString(", ") { Contactos.obtener(this, it)?.etiqueta ?: "(contacto borrado)" }
+        val partes = mutableListOf<String>()
+        if (cambiados.isNotEmpty()) partes += "Cambiaste la fecha, la hora o el texto de lo que ya está programado en " +
+            "WhatsApp para el ${Tiempo.completo(o.momento)} (${nombres(cambiados)}): en cada chat, mantené apretado el " +
+            "mensaje programado y editalo o borralo. Acá vuelven a quedar para programar."
+        if (quitados.isNotEmpty()) partes += "Quitaste del envío a ${nombres(quitados)}, que ya tenía el mensaje programado " +
+            "en WhatsApp: borralo en su chat."
+        AlertDialog.Builder(this, temaDialogo())
+            .setTitle("Programado en WhatsApp")
+            .setMessage(partes.joinToString("\n\n"))
+            .setPositiveButton("Entendido, guardar") { _, _ -> programadosOk = true; guardar() }
+            .setNegativeButton("Cancelar", null)
+            .show()
+        return null
+    }
+
     private fun programar(e: Envio) {
         val id = e.id
         val momento = e.momento
         // Cancela alarmas, posposición y notificación anteriores; después programa la nueva fecha.
         Programador.quitar(this, id)
+        ProgramarWa.quitarAviso(this, id)
         Envios.guardar(this, e)
         Registro.anotar(this, "#$id envío ${if (original == null) "creado" else "editado"}")
         Programador.programar(this, ManejadorMensajes.comoAviso(this, e))
-        avisar("Programado para el ${Tiempo.completo(momento)}" + if (e.regla.repite) " (se repite)" else "")
-        finish()
+        val ventana = if (ProgramarWa.corresponde(e)) ProgramarWa.ventana(e) else ProgramarWa.Ventana.TARDE
+        avisar("Programado para el ${Tiempo.completo(momento)}" + (if (e.regla.repite) " (se repite)" else "") +
+            if (ventana == ProgramarWa.Ventana.ANTES)
+                ". Para programarlo en WhatsApp te aviso el ${Tiempo.completo(ProgramarWa.desde(e))}" else "")
+        if (ventana != ProgramarWa.Ventana.ABIERTA) { finish(); return }
+        // Ya se puede programar en WhatsApp: se ofrece hacerlo ahora (o queda el aviso en la bandeja).
+        var respondido = false
+        AlertDialog.Builder(this, temaDialogo())
+            .setTitle("Programar en WhatsApp")
+            .setMessage("Ya se puede dejar programado en WhatsApp para el ${ProgramarWa.cuando(e)}. ¿Lo hacés ahora?")
+            .setPositiveButton("Programar ahora") { _, _ ->
+                respondido = true
+                startActivity(ProgramarWa.intent(this, id))
+                finish()
+            }
+            .setNegativeButton("Más tarde") { _, _ -> respondido = true }
+            .setOnDismissListener {
+                if (!respondido || !isFinishing) {
+                    Envios.obtener(this, id)?.let { ProgramarWa.avisar(this, it) }   // queda el aviso para hacerlo después
+                    finish()
+                }
+            }
+            .show()
     }
 
     private fun confirmarBorrado(e: Envio) {
         AlertDialog.Builder(this, temaDialogo())
             .setTitle("Borrar envío")
-            .setMessage("¿Borrar «${Envios.titulo(this, e)}»?")
+            .setMessage("¿Borrar «${Envios.titulo(this, e)}»?" + ProgramarWa.avisoBorrar(this, e))
             .setPositiveButton("Borrar") { _, _ ->
                 borrarEnvio(e.id)
                 finish()
@@ -675,6 +754,7 @@ class EditarActivity : Activity() {
 /** Borra un envío: sus alarmas, su notificación y sus datos. */
 fun Activity.borrarEnvio(id: Int) {
     Programador.quitar(this, id)
+    ProgramarWa.quitarAviso(this, id)
     Envios.borrar(this, id)
     Registro.anotar(this, "#$id envío borrado")
     avisar("Envío borrado")
