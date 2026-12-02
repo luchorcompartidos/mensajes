@@ -141,6 +141,35 @@ Se llevan al núcleo (`Sms.kt`) las funciones de Recordatorios (`Envios.medir`, 
 
 ---
 
+## E. Programar en WhatsApp (etapa 0.19 → Release Patch v0.0.20) — **implementada**
+
+### E.1 Límite de WhatsApp
+- WhatsApp sumó **"Programa el mensaje"** (beta de Android, dic 2026): después de escribir, se mantiene apretado ➤ y se elige fecha y hora; **entre 10 minutos y 2 semanas antes**. Sale aunque el celular esté apagado o sin conexión.
+- No hay API, intent ni parámetro de link (`wa.me`, `ACTION_SEND`) que la active: solo se usa a mano. Accesibilidad descartada (frágil, contra los términos y contra la decisión de la app). La Cloud API de Meta no sirve (números de empresa).
+- Por eso es **semiautomático**: la app abre el chat con el texto y el usuario programa.
+
+### E.2 Cómo funciona
+- **Opción por envío** "Programar en WhatsApp" (No / Sí; en la edición, arriba de "Abrir WhatsApp automáticamente").
+- Pantalla de envío: botón **"Programar en WhatsApp: X (n de m)"** → abre el chat (o el grupo, por link o Compartir) con el texto y muestra una **burbuja flotante** arriba: "mantené apretado ➤ → «Programa el mensaje» → elegí jue 3 dic, 17:00" (permiso "Mostrar sobre otras apps", el de la apertura automática; tocarla la cierra; se va sola a los 5 min o al volver). Sin el permiso: aviso con "Dar permiso" / "Abrir WhatsApp igual" y la indicación como mensaje.
+- Al volver: **"¿Quedó programado?"** → *Sí, programado* (`Destino.programado`; ya no está pendiente por WhatsApp y encadena con el próximo) / *Se envió ya* (marca enviado; por si Compartir lo mandó directo) / *No*.
+- Con todos programados (y sin SMS por mandar) el envío **se cierra** ("WhatsApp lo manda el …"); la app no avisa a la hora. Con SMS, el SMS sigue a la hora como siempre.
+- Variables `{fecha}`, `{hora}`, `{dia}`, `{saludo}`: en este modo toman la **hora programada** (no la del momento en que se abre WhatsApp).
+
+### E.3 Ventana de 2 semanas
+- Constantes en `ProgramarWa`: mínimo 11 min (10 + 1 de margen), máximo 14 días − 1 hora (margen).
+- **Más lejos**: el **aviso previo** del núcleo (`Aviso.previo`, ya existente) suena al abrirse la ventana y muestra la notificación **"Ya podés programarlo en WhatsApp"** (canal propio "Programar en WhatsApp"; tocarla abre la pantalla de envío y WhatsApp con el primero). La tarjeta de la principal dice "Programar en WhatsApp desde el …".
+- **Dentro de la ventana** al guardar: pregunta "¿Lo hacés ahora?" (Programar ahora / Más tarde = queda la notificación). La tarjeta muestra el botón principal **"Programar en WhatsApp"**.
+- **Menos de 10 minutos o vencido**: ya no se puede; se envía como siempre (notificación, alarma, apertura automática).
+- Tocar un contacto: Programar en WhatsApp / Enviar ahora; si ya está programado: Quitar la marca (si se borró en WhatsApp) / Enviar ahora.
+
+### E.4 Repetición, edición y borrado
+- **Se repite**: cada vez se programa por separado. Lo programado se marca en el envío original; al llegar la hora, la vez separada **conserva** esas marcas (si no falta nadie se cierra sola, sin aviso) y el original sigue de cero. Si la próxima vez ya está dentro de la ventana (ej. diaria), avisa enseguida.
+- **Editar** fecha, hora o texto de algo ya programado (o quitar a ese contacto): aviso "editalo o borralo en WhatsApp" y esos destinatarios vuelven a quedar para programar.
+- **Borrar** un envío con algo programado: el aviso de borrado recuerda borrarlo en cada chat de WhatsApp.
+- CSV de envíos: **sin columna** para este modo por ahora (se activa en la edición).
+
+---
+
 ## C. Orden de etapas
 1. Probar la v0.0.11 (pendiente).
 2. **0.12** — Apertura automática de WhatsApp (sección 0) → Patch v0.0.12.
@@ -150,5 +179,6 @@ Se llevan al núcleo (`Sms.kt`) las funciones de Recordatorios (`Envios.medir`, 
 6. **0.16** — Variables desde la planilla (A.5) → Patch v0.0.17 (**hecha**).
 7. **0.17** — Mínimo Android 10 → Patch v0.0.18 (**hecha**).
 8. **0.18** — Grupos de WhatsApp (sección D): por link y por Compartir → Patch v0.0.19 (**hecha**).
-9. Después: elegir SIM, Apps Script.
+9. **0.19** — Programar en WhatsApp (sección E) → Patch v0.0.20 (**hecha**).
+10. Después: elegir SIM, Apps Script.
 - Migración de Recordatorios al núcleo: **por ahora no**.
